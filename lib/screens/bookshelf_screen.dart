@@ -4,8 +4,10 @@ import 'package:flutter/material.dart';
 
 import '../data/book_repository.dart';
 import '../models/book.dart';
+import '../services/cover_service.dart';
 import '../services/pdf_import_service.dart';
 import '../widgets/liquid_widgets.dart';
+import 'add_book_sheet.dart';
 import 'pdf_reader_screen.dart';
 
 const _coverPalette = [
@@ -17,8 +19,8 @@ const _coverPalette = [
   Color(0xFF4A4E69),
 ];
 
-/// Picks a cover colour from the title. Uses a fixed sum instead of
-/// String.hashCode, so the colour stays the same between app launches.
+/// Picks a placeholder cover colour from the title. Uses a fixed sum instead
+/// of String.hashCode, so the colour stays the same between app launches.
 Color _coverColorFor(String title) {
   final sum = title.codeUnits.fold<int>(0, (a, b) => a + b);
   return _coverPalette[sum % _coverPalette.length];
@@ -35,6 +37,7 @@ class _BookshelfScreenState extends State<BookshelfScreen> {
   static const _filters = ['All', 'Reading', 'PDFs', 'Physical'];
 
   final BookRepository _repository = BookRepository();
+  final CoverService _covers = CoverService();
 
   String _selectedFilter = 'All';
   bool _isImporting = false;
@@ -83,8 +86,29 @@ class _BookshelfScreenState extends State<BookshelfScreen> {
       ..showSnackBar(SnackBar(content: Text(message)));
   }
 
+  // -------------------------------------------------------------------------
+  // Add Book: show the bottom sheet, then run the chosen flow
+  // -------------------------------------------------------------------------
+
   Future<void> _addBook() async {
     if (_isImporting) return;
+
+    final choice = await showModalBottomSheet<AddBookChoice>(
+      context: context,
+      backgroundColor: Colors.transparent,
+      builder: (_) => const AddBookSheet(),
+    );
+    if (choice == null || !mounted) return;
+
+    switch (choice) {
+      case AddBookChoice.importPdf:
+        await _importPdf();
+      case AddBookChoice.physical:
+        await _addPhysicalBook();
+    }
+  }
+
+  Future<void> _importPdf() async {
     setState(() => _isImporting = true);
 
     ImportedPdf? imported;
@@ -128,7 +152,57 @@ class _BookshelfScreenState extends State<BookshelfScreen> {
     await _openReader(book);
   }
 
+  Future<void> _addPhysicalBook() async {
+    // Open the form. It sends back a PhysicalBookDraft, or null if cancelled.
+    final draft = await Navigator.of(context).push<PhysicalBookDraft>(
+      MaterialPageRoute(builder: (_) => const PhysicalBookForm()),
+    );
+    if (draft == null || !mounted) return;
+
+    final now = DateTime.now();
+    final id = now.millisecondsSinceEpoch.toString();
+
+    try {
+      // Copy the cover into the app folder, if the user picked one.
+      String? coverPath;
+      final temp = draft.tempCoverPath;
+      if (temp != null) {
+        coverPath = await _covers.saveCover(id, temp);
+      }
+
+      final book = Book(
+        id: id,
+        title: draft.title,
+        author: draft.author,
+        type: BookType.physical,
+        status: ReadingStatus.toRead,
+        coverPath: coverPath,
+        lastReadAt: now,
+      );
+
+      await _repository.insert(book);
+
+      if (!mounted) return;
+      setState(() => _books = [book, ..._books]);
+      _showMessage('"${book.title}" added to your shelf.');
+    } catch (e, st) {
+      debugPrint('Physical book save failed: $e\n$st');
+      _showMessage('Could not save the physical book.');
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Opening and editing books
+  // -------------------------------------------------------------------------
+
   Future<void> _openBook(Book book) async {
+    if (book.type == BookType.physical) {
+      _showMessage(
+        '"${book.title}" is a physical book. Long-press to remove it.',
+      );
+      return;
+    }
+
     final path = book.filePath;
     if (path == null) {
       _showMessage('${book.title} has no PDF attached.');
@@ -205,6 +279,10 @@ class _BookshelfScreenState extends State<BookshelfScreen> {
       _showMessage('Could not remove the book.');
     }
   }
+
+  // -------------------------------------------------------------------------
+  // Screen layout
+  // -------------------------------------------------------------------------
 
   @override
   Widget build(BuildContext context) {
@@ -401,7 +479,7 @@ class _EmptyShelf extends StatelessWidget {
               ),
               const SizedBox(height: 8),
               Text(
-                'Tap "Add Book" to import a PDF and start reading.',
+                'Tap "Add Book" to import a PDF or add a physical book.',
                 textAlign: TextAlign.center,
                 style: theme.textTheme.bodyMedium,
               ),

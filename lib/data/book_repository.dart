@@ -37,17 +37,20 @@ class BookRepository {
     await db.update('books', values, where: 'id = ?', whereArgs: [id]);
   }
 
-  /// Removes the book from the database and deletes its copied PDF.
+  /// Removes the book from the database and deletes its PDF and cover files.
   Future<void> delete(Book book) async {
     final db = await AppDatabase.instance.database;
     await db.delete('books', where: 'id = ?', whereArgs: [book.id]);
 
-    final path = book.filePath;
-    if (path != null) {
-      final file = File(path);
-      if (await file.exists()) {
-        await file.delete();
-      }
+    await _deleteFileIfExists(book.filePath);
+    await _deleteFileIfExists(book.coverPath);
+  }
+
+  Future<void> _deleteFileIfExists(String? path) async {
+    if (path == null) return;
+    final file = File(path);
+    if (await file.exists()) {
+      await file.delete();
     }
   }
 }
