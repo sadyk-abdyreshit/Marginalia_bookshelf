@@ -1,14 +1,22 @@
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:path/path.dart' as p;
 
 import '../data/book_repository.dart';
 import '../models/book.dart';
 import '../services/cover_service.dart';
 import '../services/pdf_import_service.dart';
+import '../services/pdf_scanner.dart';
+import '../services/storage_access.dart';
+import '../widgets/app_wallpaper.dart';
 import '../widgets/liquid_widgets.dart';
+import '../widgets/shelf_decor.dart';
 import 'add_book_sheet.dart';
 import 'pdf_reader_screen.dart';
+
+/// How many books fit on one shelf.
+const _booksPerShelf = 4;
 
 const _coverPalette = [
   Color(0xFF6D4C41),
@@ -19,12 +27,18 @@ const _coverPalette = [
   Color(0xFF4A4E69),
 ];
 
-/// Picks a placeholder cover colour from the title. Uses a fixed sum instead
-/// of String.hashCode, so the colour stays the same between app launches.
-Color _coverColorFor(String title) {
-  final sum = title.codeUnits.fold<int>(0, (a, b) => a + b);
-  return _coverPalette[sum % _coverPalette.length];
-}
+/// A number made from the title's letters. It stays the same between app
+/// launches, so a book always gets the same colour.
+int _titleSum(String title) => title.codeUnits.fold<int>(0, (a, b) => a + b);
+
+Color _coverColorFor(String title) =>
+    _coverPalette[_titleSum(title) % _coverPalette.length];
+
+/// A PDF is "in progress" once it has been opened and not read to the end.
+bool _isInProgress(Book book) =>
+    book.type == BookType.pdf &&
+    book.totalPages > 0 &&
+    book.currentPage < book.totalPages;
 
 class BookshelfScreen extends StatefulWidget {
   const BookshelfScreen({super.key});
@@ -33,22 +47,51 @@ class BookshelfScreen extends StatefulWidget {
   State<BookshelfScreen> createState() => _BookshelfScreenState();
 }
 
-class _BookshelfScreenState extends State<BookshelfScreen> {
-  static const _filters = ['All', 'Reading', 'PDFs', 'Physical'];
-
+class _BookshelfScreenState extends State<BookshelfScreen>
+    with WidgetsBindingObserver {
   final BookRepository _repository = BookRepository();
   final CoverService _covers = CoverService();
+  final PdfScanner _scanner = PdfScanner();
+  final StorageAccess _storage = StorageAccess();
 
-  String _selectedFilter = 'All';
+  /// 0 Home, 1 PDFs, 2 Library, 3 Profile.
+  int _tab = 0;
   bool _isImporting = false;
   bool _loading = true;
   List<Book> _books = const [];
 
+  // Phone-wide PDF search.
+  bool _hasAccess = false;
+  bool _scanning = false;
+  bool _scanDone = false;
+  List<File> _scanned = const <File>[];
+  Map<String, String> _coverFor = const <String, String>{};
+
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _loadBooks();
+    _checkAccessAndScan();
   }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    // Runs when the user comes back from the "allow access" settings page.
+    if (state == AppLifecycleState.resumed) {
+      _checkAccessAndScan();
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Loading saved books
+  // -------------------------------------------------------------------------
 
   Future<void> _loadBooks() async {
     try {
@@ -58,6 +101,7 @@ class _BookshelfScreenState extends State<BookshelfScreen> {
         _books = books;
         _loading = false;
       });
+      _fillMissingCovers(); // runs in the background, no await
     } catch (e, st) {
       debugPrint('Load failed: $e\n$st');
       if (!mounted) return;
@@ -66,17 +110,130 @@ class _BookshelfScreenState extends State<BookshelfScreen> {
     }
   }
 
-  List<Book> get _filteredBooks {
-    switch (_selectedFilter) {
-      case 'Reading':
-        return _books.where((b) => b.status == ReadingStatus.reading).toList();
-      case 'PDFs':
-        return _books.where((b) => b.type == BookType.pdf).toList();
-      case 'Physical':
-        return _books.where((b) => b.type == BookType.physical).toList();
-      default:
-        return _books;
+  /// Makes covers for imported PDFs that do not have one yet.
+  Future<void> _fillMissingCovers() async {
+    for (final book in List<Book>.of(_books)) {
+      if (!mounted) return;
+      if (book.type != BookType.pdf || book.coverPath != null) continue;
+
+      final path = book.filePath;
+      if (path == null || !File(path).existsSync()) continue;
+
+      final cover = await _covers.renderPdfCover(book.id, path);
+      if (cover == null || !mounted) continue;
+
+      final updated = book.copyWith(coverPath: cover);
+      await _repository.insert(updated); // same id, so it replaces the row
+      if (!mounted) return;
+      setState(() {
+        _books = [for (final b in _books) b.id == book.id ? updated : b];
+      });
     }
+  }
+
+  Book? _findBook(String id) {
+    for (final book in _books) {
+      if (book.id == id) return book;
+    }
+    return null;
+  }
+
+  // -------------------------------------------------------------------------
+  // Finding PDFs on the phone
+  // -------------------------------------------------------------------------
+
+  Future<void> _checkAccessAndScan() async {
+    final allowed = await _storage.hasAllFilesAccess();
+    if (!mounted) return;
+    setState(() => _hasAccess = allowed);
+    if (allowed && !_scanDone && !_scanning) {
+      _scan();
+    }
+  }
+
+  Future<void> _requestAccess() async {
+    await _storage.requestAllFilesAccess();
+    _showMessage('Turn on "Allow access to manage all files", then come back.');
+  }
+
+  Future<void> _scan() async {
+    if (_scanning) return;
+    setState(() => _scanning = true);
+    try {
+      final files = await _scanner.scan();
+      if (!mounted) return;
+
+      // Check which PDFs already have a cover from an earlier run.
+      final covers = <String, String>{};
+      for (final file in files) {
+        final id = scannedBookId(file.path);
+        final existing = await _covers.existingPdfCover(id);
+        if (existing != null) covers[id] = existing;
+      }
+      if (!mounted) return;
+
+      setState(() {
+        _scanned = files;
+        _coverFor = covers;
+        _scanDone = true;
+      });
+      _renderMissingScanCovers(); // runs in the background, no await
+    } catch (e, st) {
+      debugPrint('Scan failed: $e\n$st');
+      _showMessage('Could not search your phone for PDFs.');
+    } finally {
+      if (mounted) setState(() => _scanning = false);
+    }
+  }
+
+  /// Makes covers for found PDFs one at a time, with short pauses,
+  /// so the screen stays responsive.
+  Future<void> _renderMissingScanCovers() async {
+    for (final file in List<File>.of(_scanned)) {
+      if (!mounted) return;
+      final id = scannedBookId(file.path);
+      if (_coverFor.containsKey(id)) continue;
+
+      final cover = await _covers.renderPdfCover(id, file.path);
+      if (cover == null || !mounted) continue;
+
+      setState(() => _coverFor = {..._coverFor, id: cover});
+      await Future<void>.delayed(const Duration(milliseconds: 120));
+    }
+  }
+
+  /// Every PDF to show on the PDFs tab: the ones found on the phone, plus
+  /// PDFs imported with the + button.
+  List<Book> get _allPdfs {
+    final list = <Book>[];
+
+    for (final file in _scanned) {
+      final id = scannedBookId(file.path);
+      final saved = _findBook(id);
+      if (saved != null) {
+        list.add(saved.copyWith(coverPath: saved.coverPath ?? _coverFor[id]));
+      } else {
+        list.add(
+          Book(
+            id: id,
+            title: p.basenameWithoutExtension(file.path),
+            author: 'On this phone',
+            type: BookType.pdf,
+            status: ReadingStatus.toRead,
+            filePath: file.path,
+            coverPath: _coverFor[id],
+            lastReadAt: DateTime.fromMillisecondsSinceEpoch(0),
+          ),
+        );
+      }
+    }
+
+    for (final book in _books) {
+      if (book.type == BookType.pdf && !isScannedId(book.id)) {
+        list.add(book);
+      }
+    }
+    return list;
   }
 
   void _showMessage(String message) {
@@ -87,7 +244,7 @@ class _BookshelfScreenState extends State<BookshelfScreen> {
   }
 
   // -------------------------------------------------------------------------
-  // Add Book: show the bottom sheet, then run the chosen flow
+  // Add Book: the + button opens the sheet, then runs the chosen flow
   // -------------------------------------------------------------------------
 
   Future<void> _addBook() async {
@@ -110,50 +267,49 @@ class _BookshelfScreenState extends State<BookshelfScreen> {
 
   Future<void> _importPdf() async {
     setState(() => _isImporting = true);
-
-    ImportedPdf? imported;
     try {
-      imported = await PdfImportService().pickAndImportPdf();
-    } on PdfImportException catch (e) {
-      _showMessage(e.message);
+      ImportedPdf? imported;
+      try {
+        imported = await PdfImportService().pickAndImportPdf();
+      } on PdfImportException catch (e) {
+        _showMessage(e.message);
+        return;
+      }
+      if (imported == null || !mounted) return; // cancelled
+
+      final now = DateTime.now();
+      final id = now.millisecondsSinceEpoch.toString();
+      final coverPath = await _covers.renderPdfCover(id, imported.localPath);
+
+      final book = Book(
+        id: id,
+        title: imported.title,
+        author: 'Local PDF',
+        type: BookType.pdf,
+        status: ReadingStatus.reading,
+        coverPath: coverPath,
+        filePath: imported.localPath,
+        currentPage: 1,
+        totalPages: 0,
+        lastReadAt: now,
+      );
+
+      await _repository.insert(book);
+      if (!mounted) return;
+      setState(() {
+        _books = [book, ..._books];
+        _isImporting = false; // stop the spinner before the reader opens
+      });
+      await _openReader(book);
     } catch (e, st) {
       debugPrint('Import failed: $e\n$st');
       _showMessage('Could not import the PDF.');
+    } finally {
+      if (mounted) setState(() => _isImporting = false);
     }
-
-    if (!mounted) return;
-    setState(() => _isImporting = false);
-
-    if (imported == null) return; // cancelled, or failed (message shown)
-
-    final now = DateTime.now();
-    final book = Book(
-      id: now.millisecondsSinceEpoch.toString(),
-      title: imported.title,
-      author: 'Local PDF',
-      type: BookType.pdf,
-      status: ReadingStatus.reading,
-      filePath: imported.localPath,
-      currentPage: 1,
-      totalPages: 0,
-      lastReadAt: now,
-    );
-
-    try {
-      await _repository.insert(book);
-    } catch (e, st) {
-      debugPrint('Insert failed: $e\n$st');
-      _showMessage('Could not save the book.');
-      return;
-    }
-
-    if (!mounted) return;
-    setState(() => _books = [book, ..._books]);
-    await _openReader(book);
   }
 
   Future<void> _addPhysicalBook() async {
-    // Open the form. It sends back a PhysicalBookDraft, or null if cancelled.
     final draft = await Navigator.of(context).push<PhysicalBookDraft>(
       MaterialPageRoute(builder: (_) => const PhysicalBookForm()),
     );
@@ -163,7 +319,6 @@ class _BookshelfScreenState extends State<BookshelfScreen> {
     final id = now.millisecondsSinceEpoch.toString();
 
     try {
-      // Copy the cover into the app folder, if the user picked one.
       String? coverPath;
       final temp = draft.tempCoverPath;
       if (temp != null) {
@@ -181,10 +336,9 @@ class _BookshelfScreenState extends State<BookshelfScreen> {
       );
 
       await _repository.insert(book);
-
       if (!mounted) return;
       setState(() => _books = [book, ..._books]);
-      _showMessage('"${book.title}" added to your shelf.');
+      _showMessage('"${book.title}" added to your library.');
     } catch (e, st) {
       debugPrint('Physical book save failed: $e\n$st');
       _showMessage('Could not save the physical book.');
@@ -192,7 +346,7 @@ class _BookshelfScreenState extends State<BookshelfScreen> {
   }
 
   // -------------------------------------------------------------------------
-  // Opening and editing books
+  // Opening, progress and removing
   // -------------------------------------------------------------------------
 
   Future<void> _openBook(Book book) async {
@@ -212,7 +366,25 @@ class _BookshelfScreenState extends State<BookshelfScreen> {
       _showMessage('The PDF for "${book.title}" is no longer on this device.');
       return;
     }
-    await _openReader(book);
+
+    // A PDF from the phone is saved to the database the first time it is
+    // opened, so its reading progress is kept.
+    if (isScannedId(book.id) && _findBook(book.id) == null) {
+      final saved = book.copyWith(lastReadAt: DateTime.now());
+      try {
+        await _repository.insert(saved);
+        if (!mounted) return;
+        setState(() => _books = [saved, ..._books]);
+      } catch (e, st) {
+        debugPrint('Saving phone PDF failed: $e\n$st');
+        _showMessage('Could not open "${book.title}".');
+        return;
+      }
+      await _openReader(saved);
+      return;
+    }
+
+    await _openReader(_findBook(book.id) ?? book);
   }
 
   Future<void> _openReader(Book book) async {
@@ -229,9 +401,8 @@ class _BookshelfScreenState extends State<BookshelfScreen> {
       ),
     );
 
-    // Reload so the shelf shows the latest progress and order.
     if (!mounted) return;
-    await _loadBooks();
+    await _loadBooks(); // refresh progress and order
   }
 
   Future<void> _saveProgress(
@@ -251,11 +422,16 @@ class _BookshelfScreenState extends State<BookshelfScreen> {
   }
 
   Future<void> _confirmDelete(Book book) async {
+    if (isScannedId(book.id)) {
+      _showMessage("PDFs from your phone can't be removed from here.");
+      return;
+    }
+
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('Remove book?'),
-        content: Text('"${book.title}" will be removed from your shelf.'),
+        content: Text('"${book.title}" will be removed.'),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx, false),
@@ -268,7 +444,6 @@ class _BookshelfScreenState extends State<BookshelfScreen> {
         ],
       ),
     );
-
     if (confirmed != true) return;
 
     try {
@@ -281,14 +456,54 @@ class _BookshelfScreenState extends State<BookshelfScreen> {
   }
 
   // -------------------------------------------------------------------------
-  // Screen layout
+  // Layout
   // -------------------------------------------------------------------------
+
+  static const _destinations = [
+    NavigationDestination(
+      icon: Icon(Icons.home_outlined),
+      selectedIcon: Icon(Icons.home),
+      label: 'Home',
+    ),
+    NavigationDestination(
+      icon: Icon(Icons.picture_as_pdf_outlined),
+      selectedIcon: Icon(Icons.picture_as_pdf),
+      label: 'PDFs',
+    ),
+    NavigationDestination(
+      icon: Icon(Icons.local_library_outlined),
+      selectedIcon: Icon(Icons.local_library),
+      label: 'Library',
+    ),
+    NavigationDestination(
+      icon: Icon(Icons.person_outline),
+      selectedIcon: Icon(Icons.person),
+      label: 'Profile',
+    ),
+  ];
+
+  ThemeData _navTheme(ThemeData base) => base.copyWith(
+    navigationBarTheme: NavigationBarThemeData(
+      backgroundColor: const Color(0xE61F3129),
+      indicatorColor: const Color(0x66F6E7C1),
+      labelTextStyle: const WidgetStatePropertyAll(
+        TextStyle(
+          color: Colors.white,
+          fontSize: 12,
+          fontWeight: FontWeight.w600,
+        ),
+      ),
+      iconTheme: const WidgetStatePropertyAll(
+        IconThemeData(color: Colors.white),
+      ),
+    ),
+  );
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
 
-    return LiquidBackground(
+    return AppWallpaper(
       child: Scaffold(
         backgroundColor: Colors.transparent,
         appBar: AppBar(
@@ -296,151 +511,237 @@ class _BookshelfScreenState extends State<BookshelfScreen> {
           surfaceTintColor: Colors.transparent,
           elevation: 0,
           scrolledUnderElevation: 0,
-          title: Text(
+          title: const Text(
             'Marginalia',
-            style: theme.textTheme.headlineSmall?.copyWith(
+            style: TextStyle(
+              color: Colors.white,
+              fontSize: 24,
               fontWeight: FontWeight.w700,
+              shadows: [Shadow(color: Color(0x88000000), blurRadius: 8)],
             ),
           ),
         ),
-        floatingActionButtonLocation: FloatingActionButtonLocation.centerFloat,
-        floatingActionButton: _AddBookButton(
-          importing: _isImporting,
-          onPressed: _isImporting ? null : _addBook,
-        ),
-        body: SafeArea(
-          top: false,
-          child: Column(
-            children: [
-              SizedBox(
-                height: 52,
-                child: ListView.separated(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 16,
-                    vertical: 8,
-                  ),
-                  scrollDirection: Axis.horizontal,
-                  itemCount: _filters.length,
-                  separatorBuilder: (_, __) => const SizedBox(width: 8),
-                  itemBuilder: (context, index) {
-                    final label = _filters[index];
-                    return _FilterChip(
-                      label: label,
-                      selected: _selectedFilter == label,
-                      onTap: () => setState(() => _selectedFilter = label),
-                    );
-                  },
-                ),
+        body: SafeArea(top: false, bottom: false, child: _buildTab()),
+        floatingActionButtonLocation: FloatingActionButtonLocation.endFloat,
+        floatingActionButton: _tab == 3
+            ? null
+            : FloatingActionButton(
+                tooltip: 'Add book',
+                backgroundColor: const Color(0xFFF6E7C1),
+                foregroundColor: const Color(0xFF3E2723),
+                onPressed: _isImporting ? null : _addBook,
+                child: _isImporting
+                    ? const SizedBox(
+                        width: 22,
+                        height: 22,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Icon(Icons.add),
               ),
-              Expanded(child: _buildBody()),
-            ],
+        bottomNavigationBar: Theme(
+          data: _navTheme(theme),
+          child: NavigationBar(
+            selectedIndex: _tab,
+            onDestinationSelected: (i) => setState(() => _tab = i),
+            destinations: _destinations,
           ),
         ),
       ),
     );
   }
 
-  Widget _buildBody() {
+  Widget _buildTab() {
     if (_loading) {
-      return const Center(child: CircularProgressIndicator());
+      return const Center(
+        child: CircularProgressIndicator(color: Colors.white),
+      );
     }
 
-    if (_books.isEmpty) {
-      return const _EmptyShelf();
+    switch (_tab) {
+      case 0:
+        return _shelfList(
+          title: 'Continue reading',
+          books: _books.where(_isInProgress).toList(),
+          emptyIcon: Icons.auto_stories_outlined,
+          emptyText: 'Nothing in progress.\nOpen a PDF to start reading.',
+        );
+      case 1:
+        return _pdfsTab();
+      case 2:
+        return _shelfList(
+          title: 'Physical books',
+          books: _books.where((b) => b.type == BookType.physical).toList(),
+          emptyIcon: Icons.menu_book_outlined,
+          emptyText: 'No physical books yet.\nTap + to add one.',
+        );
+      default:
+        return const _ProfilePage();
     }
+  }
 
-    final books = _filteredBooks;
-    if (books.isEmpty) {
+  Widget _pdfsTab() {
+    if (!_hasAccess) {
       return Center(
-        child: Text(
-          'No books in this filter yet.',
-          style: Theme.of(context).textTheme.bodyMedium,
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: _AccessPrompt(onAllow: _requestAccess),
         ),
       );
     }
 
-    return GridView.builder(
-      padding: const EdgeInsets.fromLTRB(16, 8, 16, 110),
-      gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-        crossAxisCount: 2,
-        childAspectRatio: 0.66,
-        crossAxisSpacing: 14,
-        mainAxisSpacing: 14,
-      ),
-      itemCount: books.length,
-      itemBuilder: (context, index) {
-        final book = books[index];
-        return _BookCard(
-          book: book,
-          onTap: () => _openBook(book),
-          onLongPress: () => _confirmDelete(book),
-        );
-      },
+    return Column(
+      children: [
+        _ScanBar(scanning: _scanning, found: _scanned.length, onRescan: _scan),
+        Expanded(
+          child: _shelfList(
+            title: 'My PDFs',
+            books: _allPdfs,
+            emptyIcon: Icons.picture_as_pdf_outlined,
+            emptyText: _scanDone
+                ? 'No PDFs found on your phone.\nTap Rescan to search again.'
+                : 'Searching your phone...',
+          ),
+        ),
+      ],
+    );
+  }
+
+  /// A section title and its shelves, or an empty message.
+  Widget _shelfList({
+    required String title,
+    required List<Book> books,
+    required IconData emptyIcon,
+    required String emptyText,
+  }) {
+    if (books.isEmpty) {
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: _EmptyMessage(icon: emptyIcon, text: emptyText),
+        ),
+      );
+    }
+
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(12, 4, 12, 110),
+      children: [
+        _SectionTitle(title: title, count: books.length),
+        for (var start = 0; start < books.length; start += _booksPerShelf)
+          _Shelf(
+            books: books.skip(start).take(_booksPerShelf).toList(),
+            onOpen: _openBook,
+            onDelete: _confirmDelete,
+          ),
+      ],
     );
   }
 }
 
-class _FilterChip extends StatelessWidget {
-  final String label;
-  final bool selected;
-  final VoidCallback onTap;
+/// Shows how many PDFs were found, with a Rescan button.
+class _ScanBar extends StatelessWidget {
+  final bool scanning;
+  final int found;
+  final VoidCallback onRescan;
 
-  const _FilterChip({
-    required this.label,
-    required this.selected,
-    required this.onTap,
+  const _ScanBar({
+    required this.scanning,
+    required this.found,
+    required this.onRescan,
   });
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-
-    return GlassCard(
-      onTap: onTap,
-      borderRadius: BorderRadius.circular(20),
-      blur: 12,
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-      tint: selected ? theme.colorScheme.primary.withValues(alpha: 0.30) : null,
-      child: Text(
-        label,
-        style: theme.textTheme.labelLarge?.copyWith(
-          fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 4, 12, 0),
+      child: GlassCard(
+        borderRadius: BorderRadius.circular(16),
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 4),
+        child: Row(
+          children: [
+            if (scanning) ...[
+              const SizedBox(
+                width: 16,
+                height: 16,
+                child: CircularProgressIndicator(strokeWidth: 2),
+              ),
+              const SizedBox(width: 10),
+            ],
+            Expanded(
+              child: Text(
+                scanning
+                    ? 'Searching your phone...'
+                    : '$found PDFs found on your phone',
+                style: Theme.of(context).textTheme.bodyMedium,
+              ),
+            ),
+            TextButton(
+              onPressed: scanning ? null : onRescan,
+              child: const Text('Rescan'),
+            ),
+          ],
         ),
       ),
     );
   }
 }
 
-class _AddBookButton extends StatelessWidget {
-  final bool importing;
-  final VoidCallback? onPressed;
+/// Asks for the "all files" permission.
+class _AccessPrompt extends StatelessWidget {
+  final VoidCallback onAllow;
 
-  const _AddBookButton({required this.importing, required this.onPressed});
+  const _AccessPrompt({required this.onAllow});
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
 
     return GlassCard(
-      onTap: onPressed,
-      borderRadius: BorderRadius.circular(30),
-      blur: 20,
-      padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 14),
-      tint: theme.colorScheme.primary.withValues(alpha: 0.28),
-      child: Row(
+      padding: const EdgeInsets.all(24),
+      child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
-          importing
-              ? const SizedBox(
-                  width: 18,
-                  height: 18,
-                  child: CircularProgressIndicator(strokeWidth: 2),
-                )
-              : const Icon(Icons.add),
-          const SizedBox(width: 10),
+          Icon(Icons.folder_open, size: 48, color: theme.colorScheme.primary),
+          const SizedBox(height: 14),
           Text(
-            importing ? 'Importing...' : 'Add Book',
-            style: theme.textTheme.titleSmall?.copyWith(
+            'To show all PDFs on your phone, Marginalia needs access to the files on this device.',
+            textAlign: TextAlign.center,
+            style: theme.textTheme.bodyMedium,
+          ),
+          const SizedBox(height: 16),
+          FilledButton(onPressed: onAllow, child: const Text('Allow access')),
+        ],
+      ),
+    );
+  }
+}
+
+class _SectionTitle extends StatelessWidget {
+  final String title;
+  final int count;
+
+  const _SectionTitle({required this.title, required this.count});
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(4, 10, 4, 12),
+      child: Row(
+        children: [
+          Text(
+            title,
+            style: const TextStyle(
+              color: Colors.white,
+              fontSize: 18,
+              fontWeight: FontWeight.w700,
+              shadows: [Shadow(color: Color(0x88000000), blurRadius: 6)],
+            ),
+          ),
+          const SizedBox(width: 8),
+          Text(
+            '$count',
+            style: const TextStyle(
+              color: Colors.white70,
+              fontSize: 14,
               fontWeight: FontWeight.w600,
             ),
           ),
@@ -450,53 +751,61 @@ class _AddBookButton extends StatelessWidget {
   }
 }
 
-class _EmptyShelf extends StatelessWidget {
-  const _EmptyShelf();
+/// One shelf: up to 4 frontal covers standing on a plank.
+class _Shelf extends StatelessWidget {
+  final List<Book> books;
+  final void Function(Book book) onOpen;
+  final void Function(Book book) onDelete;
+
+  const _Shelf({
+    required this.books,
+    required this.onOpen,
+    required this.onDelete,
+  });
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-
-    return Center(
+    return RepaintBoundary(
       child: Padding(
-        padding: const EdgeInsets.all(24),
-        child: GlassCard(
-          padding: const EdgeInsets.all(28),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(
-                Icons.auto_stories_outlined,
-                size: 56,
-                color: theme.colorScheme.primary,
-              ),
-              const SizedBox(height: 16),
-              Text(
-                'Your shelf is empty',
-                style: theme.textTheme.titleMedium?.copyWith(
-                  fontWeight: FontWeight.w700,
-                ),
-              ),
-              const SizedBox(height: 8),
-              Text(
-                'Tap "Add Book" to import a PDF or add a physical book.',
-                textAlign: TextAlign.center,
-                style: theme.textTheme.bodyMedium,
-              ),
-            ],
-          ),
+        padding: const EdgeInsets.only(bottom: 18),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.end,
+              children: List.generate(_booksPerShelf, (slot) {
+                if (slot >= books.length) {
+                  return const Expanded(child: SizedBox.shrink());
+                }
+                final book = books[slot];
+                return Expanded(
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 4),
+                    child: _BookCover(
+                      book: book,
+                      onTap: () => onOpen(book),
+                      onLongPress: () => onDelete(book),
+                    ),
+                  ),
+                );
+              }),
+            ),
+            const ShelfPlank(),
+          ],
         ),
       ),
     );
   }
 }
 
-class _BookCard extends StatelessWidget {
+/// A frontal book cover with its title below it.
+class _BookCover extends StatelessWidget {
   final Book book;
   final VoidCallback onTap;
   final VoidCallback onLongPress;
 
-  const _BookCard({
+  const _BookCover({
     required this.book,
     required this.onTap,
     required this.onLongPress,
@@ -504,57 +813,84 @@ class _BookCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
     final coverPath = book.coverPath;
-    final hasCover = coverPath != null && File(coverPath).existsSync();
+    final progress = book.type == BookType.pdf && book.totalPages > 0
+        ? book.progress
+        : 0.0;
 
-    return GlassCard(
-      onTap: onTap,
-      onLongPress: onLongPress,
-      borderRadius: BorderRadius.circular(24),
-      padding: EdgeInsets.zero,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Expanded(
-            child: hasCover
-                ? Image.file(File(coverPath), fit: BoxFit.cover)
-                : _CoverPlaceholder(book: book),
-          ),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(12, 10, 12, 12),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  book.title,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: theme.textTheme.bodyMedium?.copyWith(
-                    fontWeight: FontWeight.w600,
-                  ),
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        AspectRatio(
+          aspectRatio: 2 / 3,
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(6),
+              boxShadow: [
+                BoxShadow(
+                  color: Colors.black.withValues(alpha: 0.35),
+                  blurRadius: 6,
+                  offset: const Offset(0, 3),
                 ),
-                Text(
-                  book.author,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: theme.textTheme.bodySmall,
-                ),
-                if (book.type == BookType.pdf && book.totalPages > 0) ...[
-                  const SizedBox(height: 8),
-                  LinearProgressIndicator(value: book.progress, minHeight: 4),
-                  const SizedBox(height: 4),
-                  Text(
-                    '${book.currentPage} / ${book.totalPages}',
-                    style: theme.textTheme.labelSmall,
-                  ),
-                ],
               ],
             ),
+            child: Material(
+              color: Colors.transparent,
+              child: InkWell(
+                onTap: onTap,
+                onLongPress: onLongPress,
+                borderRadius: BorderRadius.circular(6),
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(6),
+                  child: Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      coverPath != null
+                          ? Image.file(
+                              File(coverPath),
+                              fit: BoxFit.cover,
+                              cacheWidth: 360,
+                              errorBuilder: (_, __, ___) =>
+                                  _CoverPlaceholder(book: book),
+                            )
+                          : _CoverPlaceholder(book: book),
+                      if (progress > 0)
+                        Positioned(
+                          left: 0,
+                          right: 0,
+                          bottom: 0,
+                          height: 4,
+                          child: FractionallySizedBox(
+                            alignment: Alignment.centerLeft,
+                            widthFactor: progress,
+                            child: const ColoredBox(color: Colors.white),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
           ),
-        ],
-      ),
+        ),
+        const SizedBox(height: 6),
+        SizedBox(
+          height: 30,
+          child: Text(
+            book.title,
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            textAlign: TextAlign.center,
+            style: const TextStyle(
+              color: Colors.white,
+              fontSize: 11,
+              fontWeight: FontWeight.w600,
+              shadows: [Shadow(color: Color(0x99000000), blurRadius: 4)],
+            ),
+          ),
+        ),
+      ],
     );
   }
 }
@@ -568,38 +904,67 @@ class _CoverPlaceholder extends StatelessWidget {
   Widget build(BuildContext context) {
     final color = _coverColorFor(book.title);
 
-    return Container(
-      padding: const EdgeInsets.all(14),
+    return DecoratedBox(
       decoration: BoxDecoration(
         gradient: LinearGradient(
           begin: Alignment.topLeft,
           end: Alignment.bottomRight,
-          colors: [color, color.withValues(alpha: 0.55)],
+          colors: [color, color.withValues(alpha: 0.6)],
         ),
       ),
       child: Center(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(
-              book.type == BookType.pdf
-                  ? Icons.picture_as_pdf_outlined
-                  : Icons.menu_book_outlined,
-              size: 34,
-              color: Colors.white.withValues(alpha: 0.92),
-            ),
-            const SizedBox(height: 10),
-            Text(
-              book.title,
-              textAlign: TextAlign.center,
-              maxLines: 3,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(
-                color: Colors.white,
-                fontWeight: FontWeight.w600,
-              ),
-            ),
-          ],
+        child: Icon(
+          book.type == BookType.pdf
+              ? Icons.picture_as_pdf_outlined
+              : Icons.menu_book_outlined,
+          size: 30,
+          color: Colors.white.withValues(alpha: 0.92),
+        ),
+      ),
+    );
+  }
+}
+
+class _EmptyMessage extends StatelessWidget {
+  final IconData icon;
+  final String text;
+
+  const _EmptyMessage({required this.icon, required this.text});
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+
+    return GlassCard(
+      padding: const EdgeInsets.all(28),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(icon, size: 56, color: theme.colorScheme.primary),
+          const SizedBox(height: 16),
+          Text(
+            text,
+            textAlign: TextAlign.center,
+            style: theme.textTheme.bodyMedium,
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _ProfilePage extends StatelessWidget {
+  const _ProfilePage();
+
+  @override
+  Widget build(BuildContext context) {
+    return const Center(
+      child: Text(
+        'Profile',
+        style: TextStyle(
+          color: Colors.white,
+          fontSize: 20,
+          fontWeight: FontWeight.w700,
         ),
       ),
     );

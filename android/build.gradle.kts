@@ -35,3 +35,11 @@ subprojects {
 tasks.register<Delete>("clean") {
     delete(rootProject.layout.buildDirectory)
 }
+
+// Skip the release "lint vital" check. It crashes on some plugins with
+// "For input string: 37.0". Lint only reports issues; it does not change the app.
+allprojects {
+    tasks.matching { it.name.startsWith("lintVital") }.configureEach {
+        enabled = false
+    }
+}
