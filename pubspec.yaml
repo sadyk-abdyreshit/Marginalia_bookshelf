@@ -1,0 +1,35 @@
+name: marginalia
+description: "A PDF reader and virtual bookshelf app for digital and physical books."
+publish_to: 'none'
+
+version: 1.0.0+1
+
+environment:
+  sdk: ^3.9.2
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+  cupertino_icons: ^1.0.8
+
+  # PDF viewer (PDFium-backed)
+  pdfrx: ^2.2.24
+  # Pick local .pdf files
+  file_picker: ^11.0.2
+  # Capture physical book covers with camera or pick from gallery
+  image_picker: ^1.1.2
+  # Local SQLite database for bookshelf & reading progress
+  sqflite: ^2.4.1
+  # App documents/cache directories for storing copies of PDFs and covers
+  path_provider: ^2.1.5
+  # Cross-platform path joining
+  path: ^1.9.0
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^5.0.0
+
+flutter:
+  uses-material-design: true
