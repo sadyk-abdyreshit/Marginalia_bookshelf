@@ -37,10 +37,11 @@ class BookRepository {
     await db.update('books', values, where: 'id = ?', whereArgs: [id]);
   }
 
-  /// Removes the book from the database and deletes its PDF and cover files.
+  /// Removes the book, its highlights, and its copied PDF and cover files.
   Future<void> delete(Book book) async {
     final db = await AppDatabase.instance.database;
     await db.delete('books', where: 'id = ?', whereArgs: [book.id]);
+    await db.delete('highlights', where: 'book_id = ?', whereArgs: [book.id]);
 
     await _deleteFileIfExists(book.filePath);
     await _deleteFileIfExists(book.coverPath);
