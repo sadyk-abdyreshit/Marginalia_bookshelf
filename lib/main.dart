@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:pdfrx/pdfrx.dart';
 import 'package:marginalia/l10n/app_strings.dart';
+import 'package:flutter/services.dart';
 
 import 'screens/bookshelf_screen.dart';
 import 'services/app_settings.dart';
@@ -11,10 +12,16 @@ import 'services/phone_pdf_library.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+
+  // Allow the application to draw behind Android system bars.
+  await SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+
   await pdfrxFlutterInitialize();
   await AppSettings.instance.load();
   await authService.load();
+
   runApp(const MarginaliaApp());
+
   unawaited(PhonePdfLibrary.instance.start());
 }
 

@@ -13,7 +13,10 @@ import '../services/pdf_import_service.dart';
 import '../services/pdf_scanner.dart';
 import '../services/phone_pdf_library.dart';
 import '../widgets/app_wallpaper.dart';
+import '../widgets/app_wordmark.dart';
 import '../widgets/shelf_decor.dart';
+import '../widgets/book_3d.dart';
+import 'home_remove_dialog.dart';
 import 'add_book_sheet.dart';
 import 'pdf_reader_screen.dart';
 import 'profile_page.dart';
@@ -352,6 +355,14 @@ class _BookshelfScreenState extends State<BookshelfScreen> {
       _say('phonePdfNoRemove');
       return;
     }
+    // On the Home tab, long-press only takes the book off Home.
+    if (_tab == 0) {
+      if (await confirmRemoveFromHome(context, book.title)) {
+        await _repository.updateProgress(book.id, totalPages: 0);
+        await _loadBooks();
+      }
+      return;
+    }
 
     final confirmed = await showDialog<bool>(
       context: context,
@@ -403,42 +414,54 @@ class _BookshelfScreenState extends State<BookshelfScreen> {
     final onProfile = _tab == 3;
 
     // The Profile tab uses the app theme; the shelves use the wallpaper.
-    final lightText = onProfile
-        ? theme.brightness == Brightness.dark
-        : preset.isDark;
-    final titleColor = onProfile
-        ? theme.colorScheme.onSurface
-        : preset.textColor;
+    final titleColor = preset.textColor;
 
     return AppWallpaper(
       child: Scaffold(
-        backgroundColor: onProfile
-            ? theme.colorScheme.surface
-            : Colors.transparent,
+        extendBodyBehindAppBar: true,
+        extendBody: true,
+        backgroundColor: Colors.transparent,
+
         appBar: AppBar(
+          centerTitle: true,
+          toolbarHeight: kToolbarHeight,
+
           backgroundColor: Colors.transparent,
           surfaceTintColor: Colors.transparent,
           elevation: 0,
           scrolledUnderElevation: 0,
-          systemOverlayStyle: lightText
-              ? SystemUiOverlayStyle.light
-              : SystemUiOverlayStyle.dark,
-          title: Text(
-            onProfile ? context.tr('profile') : 'Marginalia',
-            style: TextStyle(
-              color: titleColor,
-              fontSize: 24,
-              fontWeight: FontWeight.w700,
-              shadows: onProfile
-                  ? null
-                  : [Shadow(color: preset.shadowColor, blurRadius: 8)],
-            ),
+
+          systemOverlayStyle: SystemUiOverlayStyle(
+            statusBarColor: Colors.transparent,
+            statusBarIconBrightness: preset.isDark
+                ? Brightness.light
+                : Brightness.dark,
+            statusBarBrightness: preset.isDark
+                ? Brightness.dark
+                : Brightness.light,
           ),
+
+          title: onProfile
+              ? Text(
+                  context.tr('profile'),
+                  style: TextStyle(
+                    color: titleColor,
+                    fontSize: 24,
+                    fontWeight: FontWeight.w700,
+                  ),
+                )
+              : AppWordmark(color: titleColor, height: 38),
         ),
-        body: SafeArea(
-          top: false,
-          bottom: false,
-          child: _buildTab(context, preset),
+
+        body: Padding(
+          padding: EdgeInsets.only(
+            top: MediaQuery.of(context).padding.top + kToolbarHeight,
+          ),
+          child: SafeArea(
+            top: false,
+            bottom: false,
+            child: _buildTab(context, preset),
+          ),
         ),
         floatingActionButtonLocation: FloatingActionButtonLocation.endFloat,
         floatingActionButton: onProfile
@@ -678,7 +701,7 @@ class _Shelf extends StatelessWidget {
   }
 }
 
-/// A frontal book cover with its title below it.
+/// A 3D book with its title below it.
 class _BookCover extends StatelessWidget {
   final WallpaperPreset preset;
   final Book book;
@@ -703,56 +726,35 @@ class _BookCover extends StatelessWidget {
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        AspectRatio(
-          aspectRatio: 2 / 3,
-          child: DecoratedBox(
-            decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(6),
-              boxShadow: [
-                BoxShadow(
-                  color: Colors.black.withValues(alpha: 0.35),
-                  blurRadius: 6,
-                  offset: const Offset(0, 3),
-                ),
-              ],
-            ),
-            child: Material(
-              color: Colors.transparent,
-              child: InkWell(
-                onTap: onTap,
-                onLongPress: onLongPress,
-                borderRadius: BorderRadius.circular(6),
-                child: ClipRRect(
-                  borderRadius: BorderRadius.circular(6),
-                  child: Stack(
-                    fit: StackFit.expand,
-                    children: [
-                      coverPath != null
-                          ? Image.file(
-                              File(coverPath),
-                              fit: BoxFit.cover,
-                              cacheWidth: 360,
-                              errorBuilder: (_, __, ___) =>
-                                  _CoverPlaceholder(book: book),
-                            )
-                          : _CoverPlaceholder(book: book),
-                      if (progress > 0)
-                        Positioned(
-                          left: 0,
-                          right: 0,
-                          bottom: 0,
-                          height: 4,
-                          child: FractionallySizedBox(
-                            alignment: Alignment.centerLeft,
-                            widthFactor: progress,
-                            child: const ColoredBox(color: Colors.white),
-                          ),
-                        ),
-                    ],
+        Book3D(
+          pages: book.totalPages,
+          onTap: onTap,
+          onLongPress: onLongPress,
+          cover: Stack(
+            fit: StackFit.expand,
+            children: [
+              coverPath != null
+                  ? Image.file(
+                      File(coverPath),
+                      fit: BoxFit.cover,
+                      cacheWidth: 360,
+                      errorBuilder: (_, __, ___) =>
+                          _CoverPlaceholder(book: book),
+                    )
+                  : _CoverPlaceholder(book: book),
+              if (progress > 0)
+                Positioned(
+                  left: 0,
+                  right: 0,
+                  bottom: 0,
+                  height: 4,
+                  child: FractionallySizedBox(
+                    alignment: Alignment.centerLeft,
+                    widthFactor: progress,
+                    child: const ColoredBox(color: Colors.white),
                   ),
                 ),
-              ),
-            ),
+            ],
           ),
         ),
         const SizedBox(height: 6),

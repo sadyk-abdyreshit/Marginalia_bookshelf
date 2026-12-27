@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -6,7 +7,10 @@ import 'package:pdfrx/pdfrx.dart';
 
 import '../data/highlight_repository.dart';
 import '../models/highlight.dart';
+import '../services/reader_prefs.dart';
 import '../services/screen_service.dart';
+import '../services/share_service.dart';
+import 'reader_sheets.dart';
 
 /// The highlight colour (yellow) as an ARGB number.
 const _highlightColor = 0xFFFFF176;
@@ -36,18 +40,29 @@ class PdfReaderScreen extends StatefulWidget {
 class _PdfReaderScreenState extends State<PdfReaderScreen> {
   static const _barColor = Color(0xF21F3129);
   static const _accent = Color(0xFFF6E7C1);
-  static const _readerBackground = Color(0xFF1E1E1E);
 
-  final PdfViewerController _controller = PdfViewerController();
   final HighlightRepository _highlightRepo = HighlightRepository();
+  final ReaderPrefsStore _prefsStore = ReaderPrefsStore();
   final ScreenService _screen = ScreenService();
+  final ShareService _share = ShareService();
+
+  // The controller, searcher and viewer are replaced together whenever a
+  // setting that is fixed at creation time changes.
+  PdfViewerController _controller = PdfViewerController();
+  late PdfTextSearcher _searcher = _newSearcher();
+  Widget? _viewer;
+  int _viewerGeneration = 0;
+
+  ReaderPrefs _prefs = const ReaderPrefs();
 
   bool _controlsVisible = true;
-  int _currentPage = 1;
-  int _pageCount = 0;
+  bool _searching = false;
+  final TextEditingController _searchText = TextEditingController();
 
-  /// The page number while the user drags the slider, otherwise null.
+  late int _currentPage = max(1, widget.initialPage);
+  int _pageCount = 0;
   double? _dragPage;
+  int _swipeStartPage = 1;
 
   bool _autoBrightness = true;
   double _brightness = 0.5;
@@ -55,73 +70,173 @@ class _PdfReaderScreenState extends State<PdfReaderScreen> {
   List<Highlight> _highlights = const [];
   Map<int, List<Highlight>> _byPage = const {};
 
-  // The viewer is built once and reused. Showing or hiding the bars then
-  // does not rebuild the PDF.
-  late final PdfViewerParams _viewerParams = PdfViewerParams(
-    backgroundColor: _readerBackground,
-    textSelectionParams: const PdfTextSelectionParams(),
-    onViewerReady: _onViewerReady,
-    onPageChanged: _onPageChanged,
-    onGeneralTap: _onGeneralTap,
-    pagePaintCallbacks: [_paintHighlights],
-    customizeContextMenuItems: _customizeMenu,
-    errorBannerBuilder: (context, error, stackTrace, documentRef) {
-      debugPrint('PdfReaderScreen document error: $error');
-      return Center(
-        child: Padding(
-          padding: const EdgeInsets.all(24),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              const Icon(
-                Icons.picture_as_pdf_outlined,
-                size: 48,
-                color: Colors.white70,
-              ),
-              const SizedBox(height: 12),
-              const Text(
-                'Could not open this PDF',
-                style: TextStyle(
-                  color: Colors.white,
-                  fontSize: 16,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-              const SizedBox(height: 8),
-              Text(
-                '$error',
-                textAlign: TextAlign.center,
-                style: const TextStyle(color: Colors.white70, fontSize: 12),
-              ),
-            ],
-          ),
-        ),
-      );
-    },
-  );
-
-  late final Widget _viewer = PdfViewer.file(
-    widget.filePath,
-    controller: _controller,
-    initialPageNumber: widget.initialPage < 1 ? 1 : widget.initialPage,
-    params: _viewerParams,
-  );
-
   @override
   void initState() {
     super.initState();
-    _currentPage = widget.initialPage < 1 ? 1 : widget.initialPage;
+    _openViewer();
     _loadHighlights();
     _loadSystemBrightness();
   }
 
   @override
   void dispose() {
-    // Put everything back the way the bookshelf expects it.
+    _searcher.removeListener(_onSearchChanged);
+    _searcher.dispose();
+    _searchText.dispose();
     unawaited(_screen.setWindowBrightness(null));
     unawaited(SystemChrome.setPreferredOrientations(DeviceOrientation.values));
     unawaited(SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge));
     super.dispose();
+  }
+
+  // -------------------------------------------------------------------------
+  // Building and rebuilding the viewer
+  // -------------------------------------------------------------------------
+
+  PdfTextSearcher _newSearcher() =>
+      PdfTextSearcher(_controller)..addListener(_onSearchChanged);
+
+  Future<void> _openViewer() async {
+    final prefs = await _prefsStore.load(widget.bookId);
+    if (!mounted) return;
+    setState(() {
+      _prefs = prefs;
+      _viewer = _createViewer();
+    });
+  }
+
+  Widget _createViewer() {
+    final horizontal = _prefs.horizontal;
+
+    return PdfViewer.file(
+      widget.filePath,
+      key: ValueKey(_viewerGeneration),
+      controller: _controller,
+      initialPageNumber: _currentPage,
+      params: PdfViewerParams(
+        backgroundColor: Colors.transparent,
+        textSelectionParams: const PdfTextSelectionParams(),
+        // Vertical: the chosen speed. Horizontal: a short glide, so the
+        // page snap decides where the swipe stops.
+        interactionEndFrictionCoefficient: horizontal
+            ? ReaderScrollSpeed.normal.friction
+            : _prefs.scrollSpeed.friction,
+        layoutPages: horizontal ? _horizontalLayout : null,
+        pageAnchor: horizontal ? PdfPageAnchor.center : PdfPageAnchor.top,
+        // Horizontal: only left and right drags move the view.
+        panAxis: horizontal ? PanAxis.horizontal : PanAxis.free,
+        calculateInitialZoom: horizontal
+            ? (document, controller, fitZoom, coverZoom) => fitZoom
+            : null,
+        onInteractionStart: horizontal ? _onSwipeStart : null,
+        onInteractionEnd: horizontal ? _onSwipeEnd : null,
+        onViewerReady: _onViewerReady,
+        onPageChanged: _onPageChanged,
+        onGeneralTap: _onGeneralTap,
+        // Order matters: page colours first, then highlights, then search.
+        pagePaintCallbacks: [_paintColorMode, _paintHighlights, _paintSearch],
+        customizeContextMenuItems: _customizeMenu,
+        errorBannerBuilder: (context, error, stackTrace, documentRef) {
+          debugPrint('PdfReaderScreen document error: $error');
+          return Center(
+            child: Padding(
+              padding: const EdgeInsets.all(24),
+              child: Text(
+                'Could not open this PDF\n\n$error',
+                textAlign: TextAlign.center,
+                style: const TextStyle(color: Colors.white),
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  /// Places the pages side by side.
+  PdfPageLayout _horizontalLayout(List<PdfPage> pages, PdfViewerParams params) {
+    final height =
+        pages.fold<double>(0, (h, page) => max(h, page.height)) +
+            params.margin * 2;
+    final rects = <Rect>[];
+    var x = params.margin;
+    for (final page in pages) {
+      rects.add(
+        Rect.fromLTWH(x, (height - page.height) / 2, page.width, page.height),
+      );
+      x += page.width + params.margin;
+    }
+    return PdfPageLayout(pageLayouts: rects, documentSize: Size(x, height));
+  }
+
+  void _onSwipeStart(ScaleStartDetails details) {
+    _swipeStartPage = _currentPage;
+  }
+
+  /// Horizontal mode: after a swipe, settle on exactly one page.
+  void _onSwipeEnd(ScaleEndDetails details) {
+    final speed = details.velocity.pixelsPerSecond.dx;
+
+    // Run a moment later, after pdfrx has started its own glide,
+    // so this final position is the one the user sees.
+    Future<void>.delayed(const Duration(milliseconds: 40), () {
+      if (!mounted || !_controller.isReady) return;
+      final rects = _controller.layout.pageLayouts;
+      if (rects.isEmpty) return;
+
+      final visible = _controller.visibleRect;
+      final current = _swipeStartPage.clamp(1, rects.length).toInt();
+
+      // Zoomed in: let the user move around the page freely.
+      if (visible.width < rects[current - 1].width * 0.9) return;
+
+      var target = current;
+      if (speed < -300) {
+        target = current + 1;
+      } else if (speed > 300) {
+        target = current - 1;
+      } else {
+        // Slow drag: go to the page nearest the middle of the screen.
+        var best = double.infinity;
+        for (var i = 0; i < rects.length; i++) {
+          final distance = (rects[i].center.dx - visible.center.dx).abs();
+          if (distance < best) {
+            best = distance;
+            target = i + 1;
+          }
+        }
+      }
+
+      _controller.goToPage(
+        pageNumber: target.clamp(1, rects.length).toInt(),
+        anchor: PdfPageAnchor.center,
+        duration: const Duration(milliseconds: 250),
+      );
+    });
+  }
+
+  void _applyPrefs(ReaderPrefs next) {
+    // Direction and speed are fixed when the viewer is created, so the viewer
+    // is rebuilt when they change. The current page is kept.
+    final needsNewViewer = next.horizontal != _prefs.horizontal ||
+        next.scrollSpeed != _prefs.scrollSpeed;
+
+    setState(() => _prefs = next);
+    if (needsNewViewer) {
+      _rebuildViewer();
+    } else {
+      _repaintPages();
+    }
+    unawaited(_prefsStore.save(widget.bookId, next));
+  }
+
+  void _rebuildViewer() {
+    _searcher.removeListener(_onSearchChanged);
+    _searcher.dispose();
+    _controller = PdfViewerController();
+    _searcher = _newSearcher();
+    _viewerGeneration++;
+    setState(() => _viewer = _createViewer());
   }
 
   // -------------------------------------------------------------------------
@@ -141,16 +256,12 @@ class _PdfReaderScreenState extends State<PdfReaderScreen> {
     widget.onPageChanged?.call(pageNumber);
   }
 
-  /// Tap logic: clear a selection, open a highlight, or show/hide the bars.
   bool _onGeneralTap(
     BuildContext context,
     PdfViewerController controller,
     PdfViewerGeneralTapHandlerDetails details,
   ) {
-    // Long-press and others: let the viewer do its usual thing.
     if (details.type != PdfViewerGeneralTapType.tap) return false;
-
-    // A tap while text is selected only clears the selection.
     if (controller.textSelectionDelegate.hasSelectedText) return false;
 
     final tapped = _highlightAt(controller, details.documentPosition);
@@ -158,8 +269,7 @@ class _PdfReaderScreenState extends State<PdfReaderScreen> {
       _showHighlightActions(tapped);
       return true;
     }
-
-    _toggleControls();
+    if (!_searching) _toggleControls();
     return true;
   }
 
@@ -169,6 +279,81 @@ class _PdfReaderScreenState extends State<PdfReaderScreen> {
     SystemChrome.setEnabledSystemUIMode(
       show ? SystemUiMode.edgeToEdge : SystemUiMode.immersiveSticky,
     );
+  }
+
+  // -------------------------------------------------------------------------
+  // Search
+  // -------------------------------------------------------------------------
+
+  void _onSearchChanged() {
+    if (!mounted) return;
+    setState(() {});
+    _repaintPages();
+  }
+
+  void _search(String text) {
+    if (!_controller.isReady) return;
+    _searcher.startTextSearch(text, caseInsensitive: true);
+  }
+
+  void _closeSearch() {
+    _searchText.clear();
+    _searcher.resetTextSearch();
+    setState(() => _searching = false);
+  }
+
+  // -------------------------------------------------------------------------
+  // Painting on the pages
+  // -------------------------------------------------------------------------
+
+  void _repaintPages() {
+    if (_controller.isReady) _controller.invalidate();
+  }
+
+  void _paintColorMode(Canvas canvas, Rect pageRect, PdfPage page) {
+    switch (_prefs.colorMode) {
+      case ReaderColorMode.day:
+        return;
+      case ReaderColorMode.night:
+        // Flips the colours: white paper becomes dark, black text light.
+        canvas.drawRect(
+          pageRect,
+          Paint()
+            ..color = const Color(0xFFE0E0E0)
+            ..blendMode = BlendMode.difference,
+        );
+      case ReaderColorMode.sepia:
+        canvas.drawRect(
+          pageRect,
+          Paint()
+            ..color = const Color(0xFFF4E4C1)
+            ..blendMode = BlendMode.multiply,
+        );
+    }
+  }
+
+  void _paintSearch(Canvas canvas, Rect pageRect, PdfPage page) {
+    _searcher.pageTextMatchPaintCallback(canvas, pageRect, page);
+  }
+
+  Rect _toRect(HighlightRect r, PdfPage page, Rect pageRect) {
+    return PdfRect(r.left, r.top, r.right, r.bottom)
+        .toRectInDocument(page: page, pageRect: pageRect);
+  }
+
+  void _paintHighlights(Canvas canvas, Rect pageRect, PdfPage page) {
+    final list = _byPage[page.pageNumber];
+    if (list == null) return;
+
+    final night = _prefs.colorMode == ReaderColorMode.night;
+    for (final h in list) {
+      final paint = Paint()
+        ..color = night ? const Color(0xFF5C5200) : Color(h.color)
+        ..blendMode = night ? BlendMode.screen : BlendMode.multiply;
+      for (final r in h.rects) {
+        canvas.drawRect(_toRect(r, page, pageRect), paint);
+      }
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -195,37 +380,6 @@ class _PdfReaderScreenState extends State<PdfReaderScreen> {
     _byPage = map;
   }
 
-  void _repaintPages() {
-    if (_controller.isReady) _controller.invalidate();
-  }
-
-  Rect _toRect(HighlightRect r, PdfPage page, Rect pageRect) {
-    return PdfRect(
-      r.left,
-      r.top,
-      r.right,
-      r.bottom,
-    ).toRectInDocument(page: page, pageRect: pageRect);
-  }
-
-  /// Draws the yellow highlights over a page. The viewer calls this for
-  /// every visible page.
-  void _paintHighlights(Canvas canvas, Rect pageRect, PdfPage page) {
-    final list = _byPage[page.pageNumber];
-    if (list == null) return;
-
-    for (final h in list) {
-      // Multiply keeps dark text dark and turns the white page yellow.
-      final paint = Paint()
-        ..color = Color(h.color)
-        ..blendMode = BlendMode.multiply;
-      for (final r in h.rects) {
-        canvas.drawRect(_toRect(r, page, pageRect), paint);
-      }
-    }
-  }
-
-  /// Finds the highlight under a tap, if there is one.
   Highlight? _highlightAt(PdfViewerController controller, Offset position) {
     if (_highlights.isEmpty || !controller.isReady) return null;
     try {
@@ -247,7 +401,6 @@ class _PdfReaderScreenState extends State<PdfReaderScreen> {
     return null;
   }
 
-  /// Adds a "Highlight" button to the menu that appears over selected text.
   void _customizeMenu(
     PdfViewerContextMenuBuilderParams params,
     List<ContextMenuButtonItem> items,
@@ -257,7 +410,7 @@ class _PdfReaderScreenState extends State<PdfReaderScreen> {
       return;
     }
     items.insert(
-      items.isEmpty ? 0 : 1, // right after Copy
+      items.isEmpty ? 0 : 1,
       ContextMenuButtonItem(
         label: 'Highlight',
         onPressed: () => _highlightSelection(params),
@@ -276,8 +429,6 @@ class _PdfReaderScreenState extends State<PdfReaderScreen> {
     } catch (e) {
       debugPrint('Reading the selection failed: $e');
     }
-
-    // Close the menu and clear the blue selection first.
     await delegate.clearTextSelection();
     params.dismissContextMenu();
 
@@ -292,18 +443,18 @@ class _PdfReaderScreenState extends State<PdfReaderScreen> {
         }
         if (rects.isEmpty) continue;
 
-        final text = range.text.replaceAll(RegExp(r'\s+'), ' ').trim();
-        final highlight = await _highlightRepo.insert(
-          Highlight(
-            bookId: widget.bookId,
-            pageNumber: range.pageNumber,
-            text: text,
-            rects: rects,
-            color: _highlightColor,
-            createdAt: DateTime.now(),
+        saved.add(
+          await _highlightRepo.insert(
+            Highlight(
+              bookId: widget.bookId,
+              pageNumber: range.pageNumber,
+              text: range.text.replaceAll(RegExp(r'\s+'), ' ').trim(),
+              rects: rects,
+              color: _highlightColor,
+              createdAt: DateTime.now(),
+            ),
           ),
         );
-        saved.add(highlight);
       }
     } catch (e, st) {
       debugPrint('Saving highlight failed: $e\n$st');
@@ -324,7 +475,6 @@ class _PdfReaderScreenState extends State<PdfReaderScreen> {
       builder: (ctx) => SafeArea(
         child: Column(
           mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             Padding(
               padding: const EdgeInsets.fromLTRB(20, 16, 20, 8),
@@ -332,7 +482,6 @@ class _PdfReaderScreenState extends State<PdfReaderScreen> {
                 highlight.text,
                 maxLines: 4,
                 overflow: TextOverflow.ellipsis,
-                style: Theme.of(ctx).textTheme.bodyMedium,
               ),
             ),
             ListTile(
@@ -349,7 +498,6 @@ class _PdfReaderScreenState extends State<PdfReaderScreen> {
         ),
       ),
     );
-
     if (!mounted || action == null) return;
 
     if (action == 'copy') {
@@ -383,8 +531,27 @@ class _PdfReaderScreenState extends State<PdfReaderScreen> {
   }
 
   // -------------------------------------------------------------------------
-  // Brightness, orientation, page jump
+  // Menu, brightness, orientation, page jump
   // -------------------------------------------------------------------------
+
+  Future<void> _onMenu(String choice) async {
+    if (choice == 'share') {
+      final name = widget.title.toLowerCase().endsWith('.pdf')
+          ? widget.title
+          : '${widget.title}.pdf';
+      final ok = await _share.sharePdf(widget.filePath, name);
+      if (!ok) _showMessage('Could not share this file.');
+      return;
+    }
+    await showAboutDocument(
+      context,
+      title: widget.title,
+      path: widget.filePath,
+      pageCount: _pageCount,
+      currentPage: _currentPage,
+      highlightCount: _highlights.length,
+    );
+  }
 
   Future<void> _loadSystemBrightness() async {
     final value = await _screen.getSystemBrightness();
@@ -427,26 +594,50 @@ class _PdfReaderScreenState extends State<PdfReaderScreen> {
   // Layout
   // -------------------------------------------------------------------------
 
+  Color get _background {
+    switch (_prefs.colorMode) {
+      case ReaderColorMode.day:
+        return const Color(0xFF1E1E1E);
+      case ReaderColorMode.night:
+        return Colors.black;
+      case ReaderColorMode.sepia:
+        return const Color(0xFF3A3124);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     return AnnotatedRegion<SystemUiOverlayStyle>(
       value: SystemUiOverlayStyle.light,
       child: Scaffold(
-        backgroundColor: _readerBackground,
+        backgroundColor: _background,
+        resizeToAvoidBottomInset: false,
         body: Stack(
           children: [
-            Positioned.fill(child: _viewer),
-            _slidingBar(top: true, child: _buildTopBar()),
-            _slidingBar(top: false, child: _buildBottomBar()),
+            Positioned.fill(
+              child: _viewer ?? const Center(child: CircularProgressIndicator()),
+            ),
+            _slidingBar(
+              top: true,
+              visible: _controlsVisible || _searching,
+              child: _searching ? _buildSearchBar() : _buildTopBar(),
+            ),
+            _slidingBar(
+              top: false,
+              visible: _controlsVisible && !_searching,
+              child: _buildBottomBar(),
+            ),
           ],
         ),
       ),
     );
   }
 
-  /// Wraps a bar so it slides and fades in and out, and ignores touches
-  /// while hidden.
-  Widget _slidingBar({required bool top, required Widget child}) {
+  Widget _slidingBar({
+    required bool top,
+    required bool visible,
+    required Widget child,
+  }) {
     const duration = Duration(milliseconds: 180);
     return Positioned(
       top: top ? 0 : null,
@@ -454,13 +645,13 @@ class _PdfReaderScreenState extends State<PdfReaderScreen> {
       left: 0,
       right: 0,
       child: IgnorePointer(
-        ignoring: !_controlsVisible,
+        ignoring: !visible,
         child: AnimatedSlide(
-          offset: _controlsVisible ? Offset.zero : Offset(0, top ? -1 : 1),
+          offset: visible ? Offset.zero : Offset(0, top ? -1 : 1),
           duration: duration,
           curve: Curves.easeOut,
           child: AnimatedOpacity(
-            opacity: _controlsVisible ? 1 : 0,
+            opacity: visible ? 1 : 0,
             duration: duration,
             child: child,
           ),
@@ -469,7 +660,70 @@ class _PdfReaderScreenState extends State<PdfReaderScreen> {
     );
   }
 
+  Widget _barButton(IconData icon, String tooltip, VoidCallback? onPressed) {
+    return IconButton(
+      tooltip: tooltip,
+      icon: Icon(icon),
+      color: Colors.white,
+      disabledColor: Colors.white30,
+      onPressed: onPressed,
+    );
+  }
+
+  Widget _buildSearchBar() {
+    final total = _searcher.matches.length;
+    final index = _searcher.currentIndex;
+    var status = '';
+    if (_searchText.text.isNotEmpty) {
+      if (total > 0) {
+        status = '${(index ?? 0) + 1}/$total';
+      } else {
+        status = _searcher.isSearching ? '...' : '0';
+      }
+    }
+
+    return Material(
+      color: _barColor,
+      child: SafeArea(
+        bottom: false,
+        child: Row(
+          children: [
+            _barButton(Icons.close, 'Close search', _closeSearch),
+            Expanded(
+              child: TextField(
+                controller: _searchText,
+                autofocus: true,
+                textInputAction: TextInputAction.search,
+                style: const TextStyle(color: Colors.white),
+                cursorColor: _accent,
+                decoration: const InputDecoration(
+                  hintText: 'Search in document',
+                  hintStyle: TextStyle(color: Colors.white54),
+                  border: InputBorder.none,
+                ),
+                onChanged: _search,
+              ),
+            ),
+            Text(status, style: const TextStyle(color: Colors.white70)),
+            _barButton(
+              Icons.keyboard_arrow_up,
+              'Previous',
+              total > 0 ? () => _searcher.goToPrevMatch() : null,
+            ),
+            _barButton(
+              Icons.keyboard_arrow_down,
+              'Next',
+              total > 0 ? () => _searcher.goToNextMatch() : null,
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   Widget _buildTopBar() {
+    final ready = _pageCount > 0;
+
     return Material(
       color: _barColor,
       child: SafeArea(
@@ -479,10 +733,10 @@ class _PdfReaderScreenState extends State<PdfReaderScreen> {
           children: [
             Row(
               children: [
-                IconButton(
-                  tooltip: 'Back',
-                  icon: const Icon(Icons.arrow_back, color: Colors.white),
-                  onPressed: () => Navigator.of(context).maybePop(),
+                _barButton(
+                  Icons.arrow_back,
+                  'Back',
+                  () => Navigator.of(context).maybePop(),
                 ),
                 Expanded(
                   child: Text(
@@ -491,20 +745,51 @@ class _PdfReaderScreenState extends State<PdfReaderScreen> {
                     overflow: TextOverflow.ellipsis,
                     style: const TextStyle(
                       color: Colors.white,
-                      fontSize: 18,
+                      fontSize: 17,
                       fontWeight: FontWeight.w600,
                     ),
                   ),
                 ),
-                const SizedBox(width: 12),
+                _barButton(
+                  Icons.search,
+                  'Search',
+                  ready ? () => setState(() => _searching = true) : null,
+                ),
+                _barButton(
+                  Icons.settings_outlined,
+                  'Reading settings',
+                  () => showReaderSettings(
+                    context,
+                    prefs: _prefs,
+                    onChanged: _applyPrefs,
+                  ),
+                ),
+                PopupMenuButton<String>(
+                  icon: const Icon(Icons.more_vert, color: Colors.white),
+                  onSelected: _onMenu,
+                  itemBuilder: (_) => const [
+                    PopupMenuItem(
+                      value: 'share',
+                      child: ListTile(
+                        leading: Icon(Icons.share),
+                        title: Text('Share file'),
+                      ),
+                    ),
+                    PopupMenuItem(
+                      value: 'about',
+                      child: ListTile(
+                        leading: Icon(Icons.info_outline),
+                        title: Text('About document'),
+                      ),
+                    ),
+                  ],
+                ),
               ],
             ),
             Row(
               children: [
                 IconButton(
-                  tooltip: _autoBrightness
-                      ? 'Brightness: automatic'
-                      : 'Use automatic brightness',
+                  tooltip: 'Automatic brightness',
                   icon: Icon(
                     _autoBrightness
                         ? Icons.brightness_auto
@@ -547,7 +832,7 @@ class _PdfReaderScreenState extends State<PdfReaderScreen> {
             children: [
               Row(
                 children: [
-                  const SizedBox(width: 48), // balances the button on the right
+                  const SizedBox(width: 48),
                   Expanded(
                     child: Text(
                       label,
@@ -576,7 +861,6 @@ class _PdfReaderScreenState extends State<PdfReaderScreen> {
                       .toDouble(),
                   activeColor: _accent,
                   inactiveColor: Colors.white24,
-                  onChangeStart: (v) => setState(() => _dragPage = v),
                   onChanged: (v) => setState(() => _dragPage = v),
                   onChangeEnd: (v) {
                     setState(() => _dragPage = null);
